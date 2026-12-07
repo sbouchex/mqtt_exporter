@@ -81,13 +81,13 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
       - name: Scan image
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # ratchet:anchore/scan-action@v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # ratchet:anchore/scan-action@v7.4.3
         id: scan-docker
         with:
           image: ${{ steps.meta.outputs.tags }}
           fail-build: false
           cache-db: true
       - name: upload Anchore scan SARIF report
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # ratchet:github/codeql-action/upload-sarif@v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # ratchet:github/codeql-action/upload-sarif@v4.39.5
         with:
           sarif_file: ${{ steps.scan-docker.outputs.sarif }}
