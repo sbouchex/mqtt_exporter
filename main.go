@@ -193,6 +193,19 @@ type pushMetrics struct {
 	sensor      *prometheus.CounterVec
 	topicBytes  *prometheus.CounterVec
 	sensorBytes *prometheus.CounterVec
+	mu          sync.Mutex
+	topicSeen   map[string]time.Time
+	sensorSeen  map[string]time.Time
+}
+
+func sampleCleanupInterval(purgeDelay int64) time.Duration {
+	if purgeDelay <= 0 {
+		return time.Second
+	}
+	if purgeDelay > int64(time.Minute/time.Second) {
+		return time.Minute
+	}
+	return time.Duration(purgeDelay) * time.Second
 }
 
 func newPushMetrics(prefix string) *pushMetrics {
@@ -225,6 +238,46 @@ func newPushMetrics(prefix string) *pushMetrics {
 			},
 			[]string{"sensor"},
 		),
+		topicSeen:  make(map[string]time.Time),
+		sensorSeen: make(map[string]time.Time),
+	}
+}
+
+func (p *pushMetrics) recordTopic(topic string, payloadSize int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.topic.WithLabelValues(topic).Inc()
+	p.topicBytes.WithLabelValues(topic).Add(float64(payloadSize))
+	p.topicSeen[topic] = time.Now()
+}
+
+func (p *pushMetrics) recordSensor(sensor string, payloadSize int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sensor.WithLabelValues(sensor).Inc()
+	p.sensorBytes.WithLabelValues(sensor).Add(float64(payloadSize))
+	p.sensorSeen[sensor] = time.Now()
+}
+
+func (p *pushMetrics) purgeExpired(now time.Time, purgeDelay time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for topic, lastSeen := range p.topicSeen {
+		if !now.Before(lastSeen.Add(purgeDelay)) {
+			p.topic.DeleteLabelValues(topic)
+			p.topicBytes.DeleteLabelValues(topic)
+			delete(p.topicSeen, topic)
+			log.Debugf("Purging expired topic counters for %s", topic)
+		}
+	}
+	for sensor, lastSeen := range p.sensorSeen {
+		if !now.Before(lastSeen.Add(purgeDelay)) {
+			p.sensor.DeleteLabelValues(sensor)
+			p.sensorBytes.DeleteLabelValues(sensor)
+			delete(p.sensorSeen, sensor)
+			log.Debugf("Purging expired sensor counters for %s", sensor)
+		}
 	}
 }
 
@@ -234,28 +287,31 @@ func newmqttCollector() *mqttCollector {
 		mu:      &sync.Mutex{},
 		samples: map[string]*newmqttSample{},
 	}
-	go c.processSamples()
+	go c.processSamples(sampleCleanupInterval(configuration.PurgeDelay))
 	return c
 }
 
-func (c *mqttCollector) processSamples() {
-	ticker := time.NewTicker(time.Minute).C
+func (c *mqttCollector) processSamples(cleanupInterval time.Duration) {
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case sample := <-c.ch:
 			c.mu.Lock()
 			c.samples[sample.Id] = sample
 			c.mu.Unlock()
-		case <-ticker:
+		case <-ticker.C:
 			// Garbage collect expired samples.
 			now := time.Now()
 			c.mu.Lock()
 			for k, sample := range c.samples {
 				if now.After(sample.Expires) {
+					log.Debugf("Purging expired sample %s", k)
 					delete(c.samples, k)
 				}
 			}
 			c.mu.Unlock()
+			pushMetricsSet.purgeExpired(now, time.Duration(configuration.PurgeDelay)*time.Second)
 		}
 	}
 }
@@ -374,8 +430,7 @@ var messagePubHandlerDefault mqtt.MessageHandler = func(client mqtt.Client, msg 
 
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
 	var data = msg.Payload()
-	pushMetricsSet.topic.WithLabelValues(msg.Topic()).Inc()
-	pushMetricsSet.topicBytes.WithLabelValues(msg.Topic()).Add(float64(len(data)))
+	pushMetricsSet.recordTopic(msg.Topic(), len(data))
 
 	var stData = string(data[:])
 	for _, vk := range reCacheIndex {
@@ -383,8 +438,7 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		log.Debugf("Matching sensor %s", vk)
 		matches := getParams(v.fre, msg.Topic())
 		if matches != nil {
-			pushMetricsSet.sensor.WithLabelValues(vk).Inc()
-			pushMetricsSet.sensorBytes.WithLabelValues(vk).Add(float64(len(data)))
+			pushMetricsSet.recordSensor(vk, len(data))
 
 			var filter = configuration.Sensors[vk]
 
@@ -603,8 +657,8 @@ func startExporter() {
 	}
 
 	// Exporter without gometrics
-	collector = newmqttCollector()
 	pushMetricsSet = newPushMetrics(configuration.Prefix)
+	collector = newmqttCollector()
 	prometheus.MustRegister(pushMetricsSet.topic, pushMetricsSet.sensor, pushMetricsSet.topicBytes, pushMetricsSet.sensorBytes)
 	prometheus.MustRegister(collector)
 	prometheus.Unregister(collectors.NewGoCollector())
