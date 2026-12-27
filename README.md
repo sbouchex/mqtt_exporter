@@ -52,7 +52,7 @@ This exporter uses 2 configuration files:
 
 ### Parameters:
 - prefix: All prometheus are prefixed by this string
-- purgeDelay: Metrics are deleted from the prometheus registry if no update occured after this delay
+- purgeDelay: Number of seconds without an update before sensor metrics and per-topic/per-sensor counters are deleted. Counter totals start over if activity resumes after deletion.
 - topics: MQTT topics to listen
 - sensors: Collection of sensor definitions with various parameters
     - payloadType: Payload type (json, collectd or raw)
